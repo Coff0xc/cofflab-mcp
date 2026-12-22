@@ -358,7 +358,7 @@ class ProtocolTests(FixtureCase):
         names = [t["name"] for t in tools["result"]["tools"]]
         self.assertEqual(names, ["search_entries", "get_entry",
                                  "get_mitigation", "get_updates_since",
-                                 "stats"])
+                                 "stats", "get_evidence"])
 
     def test_notification_gets_no_reply(self):
         self.assertIsNone(self.server.handle(
@@ -437,3 +437,19 @@ class RealCatalogConsistencyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class EvidenceTests(unittest.TestCase):
+    def test_get_evidence_no_overinference(self):
+        import json as _json
+        pilot = {"pilot_version": "evidence-v0.1", "events": [],
+                 "entries": [{"entry_id": "CVE-1", "catalog_labels": {"repro": "Full", "fix_status": "patched"}, "gap_labels": []}],
+                 "records": [{"evidence_id": "ev1", "entry_id": "CVE-1", "claim_type": "lab_observation", "outcome": "observed"},
+                             {"evidence_id": "ev2", "entry_id": "CVE-1", "claim_type": "vendor_fix_claim", "outcome": "fix_available"}]}
+        orig = cofflab_mcp.CatalogData._fetch_url
+        cofflab_mcp.CatalogData._fetch_url = staticmethod(lambda url: _json.dumps(pilot).encode())
+        try:
+            out = cofflab_mcp.tool_get_evidence(None, {"id": "CVE-1"})
+        finally:
+            cofflab_mcp.CatalogData._fetch_url = orig
+        self.assertEqual(out["wild_exploitation"], "insufficient_evidence")
+        self.assertEqual(out["fix_effective"], "insufficient_evidence")

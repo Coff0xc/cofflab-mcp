@@ -806,6 +806,30 @@ def tool_stats(data: CatalogData, args: dict) -> dict:
     }
 
 
+EVIDENCE_URL = "https://raw.githubusercontent.com/Coff0xc/cofflab/main/docs/data/evidence-v0.json"
+
+def tool_get_evidence(data: CatalogData, args: dict) -> dict:
+    """Evidence layer v0 pilot: same conclusions/reason codes as the JSON slice."""
+    tool = "get_evidence"
+    _check_args(tool, args, {"id"})
+    entry_id = _require_id(tool, args)
+    pilot = json.loads(CatalogData._fetch_url(EVIDENCE_URL))
+    withdrawn = {ev["target"] for ev in pilot.get("events", []) if ev.get("type") in ("withdraw", "supersede")}
+    recs = [r for r in pilot["records"] if r["entry_id"] == entry_id and r["evidence_id"] not in withdrawn]
+    entry = next((e for e in pilot["entries"] if e["entry_id"] == entry_id), None)
+    if entry is None:
+        return {"id": entry_id, "pilot": pilot["pilot_version"],
+                "conclusion": "insufficient_evidence", "reason_code": "not_in_pilot_sample"}
+    wild = any(r["claim_type"] == "wild_report" and r["outcome"] == "reported" for r in recs)
+    assess = [r for r in recs if r["claim_type"] == "fix_assessment"]
+    return {"id": entry_id, "pilot": pilot["pilot_version"],
+            "catalog_labels": entry["catalog_labels"], "gap_labels": entry.get("gap_labels", []),
+            "records": recs,
+            "wild_exploitation": ("reported" if wild else "insufficient_evidence"),
+            "fix_effective": (assess[0]["outcome"] if assess else "insufficient_evidence"),
+            "reason_codes": {"wild": "wild_report_present" if wild else "no_wild_report_lab_does_not_imply_wild",
+                             "fix": "fix_assessment_present" if assess else "vendor_claim_without_independent_assessment"}}
+
 TOOLS = [
     {
         "name": "search_entries",
@@ -929,6 +953,15 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {},
                         "additionalProperties": False},
     },
+    {
+        "name": "get_evidence",
+        "description": ("Evidence layer v0 pilot records and reading-rule conclusions "
+                        "for one entry (24-entry stratified sample). Vendor fix claims "
+                        "and independent fix assessments are separate; absence yields "
+                        "insufficient_evidence, never inferred from catalog labels."),
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}},
+                        "required": ["id"], "additionalProperties": False},
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -936,6 +969,7 @@ TOOL_HANDLERS = {
     "get_entry": tool_get_entry,
     "get_mitigation": tool_get_mitigation,
     "get_updates_since": tool_get_updates_since,
+    "get_evidence": tool_get_evidence,
     "stats": tool_stats,
 }
 
