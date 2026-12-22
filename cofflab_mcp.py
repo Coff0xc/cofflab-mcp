@@ -37,6 +37,8 @@ Configuration (environment variables):
                              (defaults to the directory of COFFLAB_CATALOG_PATH)
   COFFLAB_CACHE_DIR          cache directory (default ~/.cache/cofflab-mcp)
   COFFLAB_CACHE_TTL_SECONDS  cache TTL in seconds (default 21600 = 6 hours)
+  COFFLAB_EVIDENCE_PATH      local evidence-v0.json path (offline/testing)
+  COFFLAB_EVIDENCE_URL       evidence slice URL override
 """
 
 from __future__ import annotations
@@ -808,38 +810,264 @@ def tool_stats(data: CatalogData, args: dict) -> dict:
 
 EVIDENCE_URL = "https://raw.githubusercontent.com/Coff0xc/cofflab/main/docs/data/evidence-v0.json"
 
+# Evidence reading rules: same conclusions and reason codes as the JSON
+# slice checker (tools/evidence_v0_check.py in Coff0xc/cofflab). A named
+# build or range is checked against each record's actual scope, record
+# order never decides, same-scope conflicts are disputed, a fix
+# assessment counts only when independent, and catalog restatements
+# never answer an evidence question. Experimental slice: not a basis
+# for automatic determination, and external adoption is unverified.
+def current_records(pilot, entry_id):
+    withdrawn = {ev["target"] for ev in pilot.get("events", [])
+                 if ev["type"] in ("withdraw", "supersede")}
+    return [r for r in pilot["records"]
+            if r["entry_id"] == entry_id and r["evidence_id"] not in withdrawn]
+
+
+# --- version scope matching -------------------------------------------------
+def _vkey(v):
+    """Comparable key for a dotted version/build string.
+
+    Numeric components compare numerically; a trailing +build or -suffix
+    is kept as a tie-breaker so exact builds stay distinct.
+    """
+    s = str(v).strip()
+    core, _, suffix = s.partition("+")
+    parts = []
+    for piece in re.split(r"[.\-_]", core):
+        parts.append((0, int(piece), "") if piece.isdigit() else (1, 0, piece))
+    return (tuple(parts), suffix)
+
+
+def _range_bounds(sel):
+    """(low, low_inclusive, high, high_inclusive); None = unbounded."""
+    low = sel.get("introduced", sel.get("min"))
+    high = sel.get("fixed", sel.get("max", sel.get("before")))
+    low_inc = sel.get("min_inclusive", True)
+    # `fixed`/`before` are exclusive by definition; explicit max defaults
+    # to inclusive unless max_inclusive says otherwise.
+    if "fixed" in sel or "before" in sel:
+        high_inc = False
+    else:
+        high_inc = sel.get("max_inclusive", True)
+    return low, low_inc, high, high_inc
+
+
+def _in_range(version, sel):
+    low, low_inc, high, high_inc = _range_bounds(sel)
+    v = _vkey(version)
+    if low is not None:
+        if v < _vkey(low) or (v == _vkey(low) and not low_inc):
+            return False
+    if high is not None:
+        if v > _vkey(high) or (v == _vkey(high) and not high_inc):
+            return False
+    return True
+
+
+def _range_covers(record_sel, query_range):
+    """True only when the record range covers the whole asked range."""
+    if record_sel.get("kind") != "range":
+        return False
+    rl, rl_inc, rh, rh_inc = _range_bounds(record_sel)
+    ql, ql_inc, qh, qh_inc = _range_bounds(query_range)
+    if rl is not None:
+        if ql is None or _vkey(rl) > _vkey(ql):
+            return False
+        if _vkey(rl) == _vkey(ql) and ql_inc and not rl_inc:
+            return False
+    if rh is not None:
+        if qh is None or _vkey(rh) < _vkey(qh):
+            return False
+        if _vkey(rh) == _vkey(qh) and qh_inc and not rh_inc:
+            return False
+    return True
+
+
+def _matches(record, version=None, range_query=None):
+    if version is None and range_query is None:
+        return True
+    sel = record["scope"]["version_selector"]
+    if version is not None:
+        if sel["kind"] == "exact":
+            return _vkey(sel.get("build")) == _vkey(version)
+        if sel["kind"] == "range":
+            return _in_range(version, sel)
+        return False  # unknown scope never matches a named build
+    if range_query is not None:
+        return _range_covers(sel, range_query)
+    return True
+
+
+def _adjudicate(records, decisive):
+    """Order-invariant conflict adjudication over matching records."""
+    outcomes = {r["outcome"] for r in records if r["outcome"] in decisive}
+    if len(outcomes) > 1:
+        return ("disputed", "conflicting_evidence_same_scope")
+    if outcomes:
+        return (next(iter(outcomes)), None)
+    return (None, None)
+
+
+def _evidence_answer(pilot, entry_id, question, scope_kind=None, version=None,
+           range_query=None):
+    """Reading rules. Returns (conclusion, reason_code).
+
+    A named build or range is checked against each record's actual scope;
+    the first record never wins by position. Same-scope conflicts are
+    ``disputed`` regardless of record order. Catalog restatements are
+    labels, never evidence.
+    """
+    recs = current_records(pilot, entry_id)
+    entry = next((e for e in pilot["entries"] if e["entry_id"] == entry_id), None)
+    if question == "catalog_label":
+        return (entry["catalog_labels"] if entry else None, "catalog_label_only")
+    if question == "wild_exploitation":
+        wild = [r for r in recs if r["claim_type"] == "wild_report"]
+        matched = [r for r in wild if _matches(r, version, range_query)]
+        if version is not None or range_query is not None:
+            if not matched:
+                return ("insufficient_evidence", "no_wild_report_for_requested_version")
+        outcome, reason = _adjudicate(matched, {"reported", "not_observed"})
+        if outcome == "disputed":
+            return (outcome, reason)
+        if outcome == "reported":
+            return ("reported", "wild_report_present")
+        return ("insufficient_evidence", "no_wild_report_lab_does_not_imply_wild")
+    if question == "fix_effective":
+        assess = [r for r in recs if r["claim_type"] == "fix_assessment"]
+        if not assess:
+            return ("insufficient_evidence",
+                    "vendor_claim_without_independent_assessment")
+        matched = [r for r in assess if _matches(r, version, range_query)]
+        if (version is not None or range_query is not None) and not matched:
+            return ("insufficient_evidence", "no_assessment_for_requested_version")
+        vendor_claimants = {r["claimant"] for r in recs
+                            if r["claim_type"] == "vendor_fix_claim"}
+        independent = [r for r in matched
+                       if r.get("independent") is True
+                       and r.get("attribution") == "independent_assessment"
+                       and r["claimant"] not in vendor_claimants
+                       and r["claimant"] != r.get("recorded_by")]
+        if not independent:
+            return ("insufficient_evidence", "assessment_not_independent")
+        outcome, reason = _adjudicate(independent, {"effective", "ineffective"})
+        if outcome is None:
+            rest = {r["outcome"] for r in independent}
+            outcome = ("not_observed" if "not_observed" in rest else
+                       "inconclusive" if "inconclusive" in rest else None)
+        if outcome == "disputed":
+            return (outcome, reason)
+        if outcome == "not_observed" and not all(
+                r.get("observation_conditions_confirmed") is True
+                for r in independent if r["outcome"] == "not_observed"):
+            return ("inconclusive", "observation_conditions_unconfirmed")
+        if outcome is None:
+            return ("insufficient_evidence",
+                    "vendor_claim_without_independent_assessment")
+        return (outcome, "fix_assessment_present")
+    if question == "affected":
+        aff = [r for r in recs if r["claim_type"] == "affected_scope"]
+        if scope_kind == "range" and range_query is None:
+            # Legacy scope_kind="range" without bounds: an exact build or
+            # unknown scope cannot answer for a whole range.
+            matched = [r for r in aff
+                       if r["scope"]["version_selector"]["kind"] == "range"]
+            if not matched:
+                return ("insufficient_evidence", "exact_build_does_not_cover_range")
+        elif scope_kind == "exact" and version is None:
+            matched = aff
+        else:
+            matched = [r for r in aff if _matches(r, version, range_query)]
+            if range_query is not None and not matched:
+                if aff:
+                    return ("insufficient_evidence", "range_not_fully_covered")
+                return ("insufficient_evidence", "no_affected_scope_evidence")
+            if version is not None and not matched:
+                return ("insufficient_evidence",
+                        "no_affected_evidence_for_requested_version")
+        if not matched:
+            return ("insufficient_evidence", "no_affected_scope_evidence")
+        outcome, reason = _adjudicate(matched, {"affected", "not_affected"})
+        if outcome == "disputed":
+            return (outcome, reason)
+        if outcome is None:
+            return ("inconclusive", "affected_scope_inconclusive")
+        return (outcome, "affected_scope_present")
+    if question == "execution_separation":
+        case = next((c for c in pilot.get("execution_separation", [])
+                     if c["entry_id"] == entry_id), None)
+        if case is None:
+            return ({"catalog_label": entry["catalog_labels"] if entry else None,
+                     "execution_record": None, "fixture_status": None},
+                    "no_execution_separation_record")
+        # Three separate fields; never merged into a "verified" claim.
+        return ({"catalog_label": case["catalog_label"],
+                 "execution_record": case["execution_record"],
+                 "fixture_status": case["fixture_status"]},
+                "label_execution_fixture_separate")
+    raise ValueError(question)
+
+
+
+def _load_evidence_pilot():
+    path = os.environ.get("COFFLAB_EVIDENCE_PATH")
+    if path:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    url = os.environ.get("COFFLAB_EVIDENCE_URL", EVIDENCE_URL)
+    return json.loads(CatalogData._fetch_url(url))
+
+
 def tool_get_evidence(data: CatalogData, args: dict) -> dict:
     """Evidence layer v0 pilot: same conclusions/reason codes as the JSON slice."""
     tool = "get_evidence"
-    _check_args(tool, args, {"id"})
+    _check_args(tool, args, {"id", "version", "range"})
     entry_id = _require_id(tool, args)
-    pilot = json.loads(CatalogData._fetch_url(EVIDENCE_URL))
-    withdrawn = {ev["target"] for ev in pilot.get("events", []) if ev.get("type") in ("withdraw", "supersede")}
-    recs = [r for r in pilot["records"] if r["entry_id"] == entry_id and r["evidence_id"] not in withdrawn]
+    version = args.get("version")
+    if version is not None and not isinstance(version, str):
+        raise ToolError(f"{tool}: version must be a string")
+    range_query = args.get("range")
+    if range_query is not None and not isinstance(range_query, dict):
+        raise ToolError(f"{tool}: range must be an object")
+    pilot = _load_evidence_pilot()
+    recs = current_records(pilot, entry_id)
     entry = next((e for e in pilot["entries"] if e["entry_id"] == entry_id), None)
     separation = next((c for c in pilot.get("execution_separation", [])
                        if c["entry_id"] == entry_id), None)
+    meta = {"id": entry_id, "pilot": pilot["pilot_version"],
+            "data_revision": pilot.get("data_revision"),
+            "catalog_snapshot": pilot.get("catalog_snapshot"),
+            "status": pilot.get("status", "experimental")}
     if entry is None and separation is None:
-        return {"id": entry_id, "pilot": pilot["pilot_version"],
-                "conclusion": "insufficient_evidence", "reason_code": "not_in_pilot_sample"}
+        return {**meta, "conclusion": "insufficient_evidence",
+                "reason_code": "not_in_pilot_sample", "evidence_ids": []}
     if entry is None:
         # Historical label, execution record, and fixture status stay
         # three separate fields; never merged into a "verified" claim.
-        return {"id": entry_id, "pilot": pilot["pilot_version"],
-                "catalog_label": separation["catalog_label"],
+        return {**meta, "catalog_label": separation["catalog_label"],
                 "execution_record": separation["execution_record"],
                 "fixture_status": separation["fixture_status"],
-                "reason_code": "label_execution_fixture_separate"}
-    wild = any(r["claim_type"] == "wild_report" and r["outcome"] == "reported" for r in recs)
-    assess = [r for r in recs if r["claim_type"] == "fix_assessment"]
-    return {"id": entry_id, "pilot": pilot["pilot_version"],
-            "catalog_labels": entry["catalog_labels"], "gap_labels": entry.get("gap_labels", []),
+                "reason_code": "label_execution_fixture_separate",
+                "evidence_ids": []}
+    wild, wild_reason = _evidence_answer(
+        pilot, entry_id, "wild_exploitation", version=version,
+        range_query=range_query)
+    fix, fix_reason = _evidence_answer(
+        pilot, entry_id, "fix_effective", version=version,
+        range_query=range_query)
+    affected, affected_reason = _evidence_answer(
+        pilot, entry_id, "affected", version=version,
+        range_query=range_query)
+    return {**meta,
+            "catalog_labels": entry["catalog_labels"],
+            "gap_labels": entry.get("gap_labels", []),
             "records": recs,
-            "wild_exploitation": ("reported" if wild else "insufficient_evidence"),
-            "fix_effective": (assess[0]["outcome"] if assess else "insufficient_evidence"),
+            "evidence_ids": [r["evidence_id"] for r in recs],
+            "wild_exploitation": wild, "fix_effective": fix,
+            "affected": affected,
             "execution_separation": separation,
-            "reason_codes": {"wild": "wild_report_present" if wild else "no_wild_report_lab_does_not_imply_wild",
-                             "fix": "fix_assessment_present" if assess else "vendor_claim_without_independent_assessment"}}
+            "reason_codes": {"wild": wild_reason, "fix": fix_reason,
+                             "affected": affected_reason}}
 
 TOOLS = [
     {
@@ -966,11 +1194,18 @@ TOOLS = [
     },
     {
         "name": "get_evidence",
-        "description": ("Evidence layer v0 pilot records and reading-rule conclusions "
-                        "for one entry (24-entry stratified sample). Vendor fix claims "
-                        "and independent fix assessments are separate; absence yields "
-                        "insufficient_evidence, never inferred from catalog labels."),
-        "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}},
+        "description": ("Experimental evidence layer v0 pilot records and reading-rule "
+                        "conclusions for one entry (24-entry stratified sample; not a "
+                        "basis for automatic determination). Optional version (exact "
+                        "build) or range ({introduced, fixed}) is checked against each "
+                        "record scope; same-scope conflicts are disputed. Vendor fix "
+                        "claims, catalog restatements, and independent fix assessments "
+                        "are separate; absence yields insufficient_evidence, never "
+                        "inferred from catalog labels."),
+        "inputSchema": {"type": "object", "properties": {
+                            "id": {"type": "string"},
+                            "version": {"type": "string"},
+                            "range": {"type": "object"}},
                         "required": ["id"], "additionalProperties": False},
     },
 ]

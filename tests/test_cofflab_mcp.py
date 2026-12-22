@@ -476,3 +476,83 @@ class ExecutionSeparationTests(unittest.TestCase):
         self.assertIs(out["execution_record"]["review_executed"], False)
         self.assertEqual(out["fixture_status"]["status"], "inconclusive")
         self.assertNotIn("verified", out)
+
+class EvidenceQueryRuleTests(unittest.TestCase):
+    """Same reading rules / reason codes as the JSON slice checker."""
+
+    def _pilot(self, records, events=None):
+        return {"pilot_version": "evidence-v0.1",
+                "data_revision": "evidence-v0.1-r2-2026-12-22",
+                "catalog_snapshot": {"id": "catalog-test"},
+                "status": "experimental", "events": events or [],
+                "entries": [{"entry_id": "CVE-1",
+                             "catalog_labels": {"repro": "Full",
+                                                "fix_status": "patched"},
+                             "gap_labels": []}],
+                "records": records}
+
+    def _rec(self, eid, claim, outcome, selector=None, **kw):
+        r = {"evidence_id": eid, "entry_id": "CVE-1", "claim_type": claim,
+             "outcome": outcome, "claimant": kw.pop("claimant", "advisory"),
+             "recorded_by": "recorder",
+             "scope": {"product": "x",
+                       "version_selector": selector or {"kind": "unknown"},
+                       "configuration": "unknown"}}
+        r.update(kw)
+        return r
+
+    def _run(self, pilot, args):
+        import json as _json
+        orig = cofflab_mcp.CatalogData._fetch_url
+        cofflab_mcp.CatalogData._fetch_url = staticmethod(
+            lambda url: _json.dumps(pilot).encode())
+        try:
+            return cofflab_mcp.tool_get_evidence(None, args)
+        finally:
+            cofflab_mcp.CatalogData._fetch_url = orig
+
+    def test_wrong_build_and_range_and_conflict_and_withdrawal(self):
+        assess = self._rec(
+            "ev-a", "fix_assessment", "effective",
+            {"kind": "exact", "build": "2.0.0"},
+            attribution="independent_assessment", independent=True,
+            claimant="independent-lab", observation_conditions_confirmed=True)
+        pilot = self._pilot([assess])
+        out = self._run(pilot, {"id": "CVE-1", "version": "2.0.0"})
+        self.assertEqual(out["fix_effective"], "effective")
+        self.assertEqual(out["evidence_ids"], ["ev-a"])
+        self.assertEqual(out["data_revision"], "evidence-v0.1-r2-2026-12-22")
+        out = self._run(pilot, {"id": "CVE-1", "version": "2.0.1"})
+        self.assertEqual(out["fix_effective"], "insufficient_evidence")
+        self.assertEqual(out["reason_codes"]["fix"],
+                         "no_assessment_for_requested_version")
+        # Withdrawal: conclusion re-adjudicated, history excluded.
+        pilot["events"] = [{"type": "withdraw", "target": "ev-a",
+                            "actor": "reviewer-b", "at": "2026-12-22T00:00:00Z",
+                            "reason": "test", "citation": "test"}]
+        out = self._run(pilot, {"id": "CVE-1", "version": "2.0.0"})
+        self.assertEqual(out["fix_effective"], "insufficient_evidence")
+        self.assertEqual(out["evidence_ids"], [])
+        # Partial range does not cover the asked range.
+        aff = self._rec("ev-r", "affected_scope", "affected",
+                        {"kind": "range", "introduced": "1.0.0",
+                         "fixed": "1.5.0"}, attribution="advisory_record")
+        out = self._run(self._pilot([aff]),
+                        {"id": "CVE-1",
+                         "range": {"introduced": "1.0.0", "fixed": "2.0.0"}})
+        self.assertEqual(out["affected"], "insufficient_evidence")
+        self.assertEqual(out["reason_codes"]["affected"],
+                         "range_not_fully_covered")
+        # Same-scope conflict is disputed in either record order.
+        a = self._rec("ev-1", "affected_scope", "affected",
+                      {"kind": "exact", "build": "3.0.0"},
+                      attribution="advisory_record", claimant="a")
+        b = self._rec("ev-2", "affected_scope", "not_affected",
+                      {"kind": "exact", "build": "3.0.0"},
+                      attribution="advisory_record", claimant="b")
+        for recs in ([a, b], [b, a]):
+            out = self._run(self._pilot(recs),
+                            {"id": "CVE-1", "version": "3.0.0"})
+            self.assertEqual(out["affected"], "disputed")
+            self.assertEqual(out["reason_codes"]["affected"],
+                             "conflicting_evidence_same_scope")
