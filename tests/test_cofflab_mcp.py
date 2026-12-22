@@ -453,3 +453,26 @@ class EvidenceTests(unittest.TestCase):
             cofflab_mcp.CatalogData._fetch_url = orig
         self.assertEqual(out["wild_exploitation"], "insufficient_evidence")
         self.assertEqual(out["fix_effective"], "insufficient_evidence")
+
+class ExecutionSeparationTests(unittest.TestCase):
+    def test_full_not_executed_fixture_separate(self):
+        import json as _json
+        pilot = {"pilot_version": "evidence-v0.1", "events": [], "entries": [],
+                 "records": [],
+                 "execution_separation": [{
+                     "entry_id": "CVE-2026-132165",
+                     "catalog_label": {"repro": "Full"},
+                     "execution_record": {"review_executed": False},
+                     "fixture_status": {"env_ref": "drupal-core",
+                                        "status": "inconclusive",
+                                        "executed": False}}]}
+        orig = cofflab_mcp.CatalogData._fetch_url
+        cofflab_mcp.CatalogData._fetch_url = staticmethod(lambda url: _json.dumps(pilot).encode())
+        try:
+            out = cofflab_mcp.tool_get_evidence(None, {"id": "CVE-2026-132165"})
+        finally:
+            cofflab_mcp.CatalogData._fetch_url = orig
+        self.assertEqual(out["catalog_label"]["repro"], "Full")
+        self.assertIs(out["execution_record"]["review_executed"], False)
+        self.assertEqual(out["fixture_status"]["status"], "inconclusive")
+        self.assertNotIn("verified", out)

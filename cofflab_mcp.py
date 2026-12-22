@@ -817,9 +817,19 @@ def tool_get_evidence(data: CatalogData, args: dict) -> dict:
     withdrawn = {ev["target"] for ev in pilot.get("events", []) if ev.get("type") in ("withdraw", "supersede")}
     recs = [r for r in pilot["records"] if r["entry_id"] == entry_id and r["evidence_id"] not in withdrawn]
     entry = next((e for e in pilot["entries"] if e["entry_id"] == entry_id), None)
-    if entry is None:
+    separation = next((c for c in pilot.get("execution_separation", [])
+                       if c["entry_id"] == entry_id), None)
+    if entry is None and separation is None:
         return {"id": entry_id, "pilot": pilot["pilot_version"],
                 "conclusion": "insufficient_evidence", "reason_code": "not_in_pilot_sample"}
+    if entry is None:
+        # Historical label, execution record, and fixture status stay
+        # three separate fields; never merged into a "verified" claim.
+        return {"id": entry_id, "pilot": pilot["pilot_version"],
+                "catalog_label": separation["catalog_label"],
+                "execution_record": separation["execution_record"],
+                "fixture_status": separation["fixture_status"],
+                "reason_code": "label_execution_fixture_separate"}
     wild = any(r["claim_type"] == "wild_report" and r["outcome"] == "reported" for r in recs)
     assess = [r for r in recs if r["claim_type"] == "fix_assessment"]
     return {"id": entry_id, "pilot": pilot["pilot_version"],
@@ -827,6 +837,7 @@ def tool_get_evidence(data: CatalogData, args: dict) -> dict:
             "records": recs,
             "wild_exploitation": ("reported" if wild else "insufficient_evidence"),
             "fix_effective": (assess[0]["outcome"] if assess else "insufficient_evidence"),
+            "execution_separation": separation,
             "reason_codes": {"wild": "wild_report_present" if wild else "no_wild_report_lab_does_not_imply_wild",
                              "fix": "fix_assessment_present" if assess else "vendor_claim_without_independent_assessment"}}
 
