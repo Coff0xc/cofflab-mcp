@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cofflab-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read-only MCP server for the cofflab vulnerability catalog"
 readme = "README.md"
 license = { text = "MIT" }

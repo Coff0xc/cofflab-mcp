@@ -5,14 +5,19 @@ Implements the Model Context Protocol (JSON-RPC 2.0 over stdio, protocol
 version 2024-11-05) using only the Python standard library. No third-party
 dependencies.
 
-The server answers four read-only questions over the public cofflab catalog
+The server answers five read-only questions over the public cofflab catalog
 (https://github.com/Coff0xc/cofflab):
 
-    search_entries   filter the slim index by keyword / flags / score
-    get_entry        full catalog record for one entry id (no PoC code
-                     unless include_code is explicitly true)
-    get_mitigation   patch / workaround / detection for one entry id
-    stats            catalog-wide counts and freshness metadata
+    search_entries     filter the slim index by keyword / product /
+                       ecosystem (derived from PURL prefixes) / flags / score
+    get_entry          full catalog record for one entry id (no PoC code
+                       unless include_code is explicitly true)
+    get_mitigation     patch / workaround / detection for one entry id
+    get_updates_since  entries added or state-changed on/after a date,
+                       derived from catalog timeline / collected / updated
+                       fields (cofflab publishes no delta feed yet, so
+                       removals and undated field changes are not visible)
+    stats              catalog-wide counts and freshness metadata
 
 Safety model:
   * Read-only. There are no write tools; nothing here can modify cofflab.
@@ -38,15 +43,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
+from datetime import date as _date
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
@@ -58,6 +65,20 @@ GITHUB_API = "https://api.github.com/repos/Coff0xc/cofflab"
 DEFAULT_CACHE_TTL_SECONDS = 6 * 60 * 60
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
+DEFAULT_UPDATES_LIMIT = 100
+MAX_UPDATES_LIMIT = 500
+
+# Event kinds get_updates_since can derive from catalog date fields.
+# "updated" is opt-in only: catalog regeneration bulk-touches that field
+# (over a thousand entries can share one updated date), so including it by
+# default would flood incremental sync with non-changes.
+UPDATE_KINDS = ("added", "disclosed", "kev_added", "wild_first_reported",
+                "patch_available", "updated")
+DEFAULT_UPDATE_KINDS = tuple(k for k in UPDATE_KINDS if k != "updated")
+
+# Friendly aliases mapped to PURL type names (pkg:<type>/...).
+ECOSYSTEM_ALIASES = {"python": "pypi", "go": "golang", "ruby": "gem",
+                     "rust": "cargo", "node": "npm", "nodejs": "npm"}
 MAX_CODE_FILE_BYTES = 32 * 1024
 MAX_CODE_TOTAL_BYTES = 128 * 1024
 MAX_CODE_FILES = 50
@@ -288,6 +309,86 @@ def _product_text(item: dict) -> str:
     return ""
 
 
+def _opt_limit(tool: str, args: dict, default: int, maximum: int) -> int:
+    limit = args.get("limit", default)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ToolError(f"{tool}: 'limit' must be an integer, got {limit!r}")
+    if not 1 <= limit <= maximum:
+        raise ToolError(f"{tool}: 'limit' must be between 1 and {maximum}")
+    return limit
+
+
+_PURL_RE = re.compile(r"^pkg:([^/]+)/(.+)$")
+
+
+def _purls(item: dict) -> list[str]:
+    purl = item.get("purl")
+    if isinstance(purl, str):
+        return [purl]
+    if isinstance(purl, list):
+        return [p for p in purl if isinstance(p, str)]
+    return []
+
+
+def _ecosystems(item: dict) -> list[str]:
+    """Ecosystems derived from PURL type prefixes, e.g. pkg:pypi/... -> pypi."""
+    found = set()
+    for purl in _purls(item):
+        match = _PURL_RE.match(purl.strip())
+        if match:
+            found.add(match.group(1).lower())
+    return sorted(found)
+
+
+def _normalize_ecosystem(value: str) -> str:
+    eco = value.strip().lower()
+    if eco.startswith("pkg:"):
+        eco = eco[len("pkg:"):]
+    eco = eco.strip("/")
+    return ECOSYSTEM_ALIASES.get(eco, eco)
+
+
+def _normalize_product_text(text: str) -> str:
+    """Lowercase and fold separators so 'widget_server', 'Widget Server'
+    and 'widget-server' all match each other (PyPI name equivalence)."""
+    decoded = urllib.parse.unquote(text).lower()
+    return re.sub(r"[-_.\s]+", "-", decoded).strip("-")
+
+
+def _product_matches(item: dict, needle_norm: str) -> bool:
+    if needle_norm in _normalize_product_text(_product_text(item)):
+        return True
+    for purl in _purls(item):
+        match = _PURL_RE.match(purl.strip())
+        name = match.group(2) if match else purl
+        # Drop a trailing @version (scoped names keep their leading @scope).
+        if "@" in name[1:]:
+            name = name.rsplit("@", 1)[0]
+        if needle_norm in _normalize_product_text(name):
+            return True
+    return False
+
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _is_date_str(value) -> bool:
+    return isinstance(value, str) and bool(_DATE_RE.match(value))
+
+
+def _require_date(tool: str, args: dict, name: str) -> str:
+    value = args.get(name)
+    if not _is_date_str(value):
+        raise ToolError(
+            f"{tool}: '{name}' is required and must be a date string "
+            f"YYYY-MM-DD, got {value!r}")
+    try:
+        _date.fromisoformat(value)
+    except ValueError:
+        raise ToolError(f"{tool}: '{name}' is not a real calendar date: {value!r}")
+    return value
+
+
 # --------------------------------------------------------------------------
 # Tools (all read-only)
 # --------------------------------------------------------------------------
@@ -295,10 +396,13 @@ def _product_text(item: dict) -> str:
 def tool_search_entries(data: CatalogData, args: dict) -> dict:
     tool = "search_entries"
     _check_args(tool, args, {
-        "query", "category", "min_score", "kev", "in_the_wild", "malware",
-        "code_available", "repro", "limit",
+        "query", "product", "ecosystem", "category", "min_score", "kev",
+        "in_the_wild", "malware", "code_available", "repro", "limit",
     })
     query = _opt_str(tool, args, "query")
+    product = _opt_str(tool, args, "product")
+    ecosystem_raw = _opt_str(tool, args, "ecosystem")
+    ecosystem = _normalize_ecosystem(ecosystem_raw) if ecosystem_raw else None
     category = _opt_str(tool, args, "category")
     repro = _opt_str(tool, args, "repro")
     flags = {
@@ -313,13 +417,19 @@ def tool_search_entries(data: CatalogData, args: dict) -> dict:
         if not 0 <= float(min_score) <= 10:
             raise ToolError(f"{tool}: 'min_score' must be between 0 and 10")
 
-    limit = args.get("limit", DEFAULT_LIMIT)
-    if isinstance(limit, bool) or not isinstance(limit, int):
-        raise ToolError(f"{tool}: 'limit' must be an integer, got {limit!r}")
-    if not 1 <= limit <= MAX_LIMIT:
-        raise ToolError(f"{tool}: 'limit' must be between 1 and {MAX_LIMIT}")
+    limit = _opt_limit(tool, args, DEFAULT_LIMIT, MAX_LIMIT)
 
     data.ensure_loaded()
+
+    if ecosystem is not None:
+        known = sorted({eco for i in data.slim_items
+                        for eco in _ecosystems(i)})
+        if ecosystem not in known:
+            raise ToolError(
+                f"{tool}: unknown ecosystem {ecosystem_raw!r} (normalized "
+                f"{ecosystem!r}); ecosystems present in the catalog "
+                f"(from PURL prefixes): {', '.join(known) or 'none'}"
+            )
 
     if category is not None:
         known = sorted({str(i.get("category")) for i in data.slim_items})
@@ -337,12 +447,19 @@ def tool_search_entries(data: CatalogData, args: dict) -> dict:
             )
 
     needle = query.lower() if query else None
+    product_needle = _normalize_product_text(product) if product else None
+    if product is not None and not product_needle:
+        raise ToolError(f"{tool}: 'product' must contain letters or digits")
     matches = []
     for item in data.slim_items:
         if needle is not None:
             haystack = f"{item.get('id', '')} {_product_text(item)}".lower()
             if needle not in haystack:
                 continue
+        if product_needle is not None and not _product_matches(item, product_needle):
+            continue
+        if ecosystem is not None and ecosystem not in _ecosystems(item):
+            continue
         if category is not None and item.get("category") != category:
             continue
         if repro is not None and item.get("repro") != repro:
@@ -366,7 +483,10 @@ def tool_search_entries(data: CatalogData, args: dict) -> dict:
         "total": len(matches),
         "returned": min(len(matches), limit),
         "limit": limit,
-        "results": matches[:limit],
+        # Copy each record: the derived ecosystems field must not mutate
+        # the cached slim index.
+        "results": [{**item, "ecosystems": _ecosystems(item)}
+                    for item in matches[:limit]],
         "_data": data.data_meta(),
     }
 
@@ -538,6 +658,127 @@ def tool_get_mitigation(data: CatalogData, args: dict) -> dict:
     }
 
 
+def _update_events(item: dict, kinds: list[str], since: str) -> list[dict]:
+    """Dated catalog events for one entry on/after `since` (inclusive).
+
+    Derivation (cofflab publishes no delta feed yet):
+      added               timeline.ingested, falling back to collected
+      disclosed           timeline.disclosed
+      kev_added           timeline.kev_added
+      wild_first_reported timeline.wild_first_reported
+      patch_available     timeline.patch_available
+      updated             updated, only when later than collected (an
+                          entry updated on its collection day is just new)
+    """
+    timeline = item.get("timeline")
+    if not isinstance(timeline, dict):
+        timeline = {}
+    collected = item.get("collected")
+    updated = item.get("updated")
+    dates = {
+        "added": timeline.get("ingested") or collected,
+        "disclosed": timeline.get("disclosed"),
+        "kev_added": timeline.get("kev_added"),
+        "wild_first_reported": timeline.get("wild_first_reported"),
+        "patch_available": timeline.get("patch_available"),
+        "updated": updated if (_is_date_str(updated)
+                               and not (_is_date_str(collected)
+                                        and updated <= collected)) else None,
+    }
+    events = [{"kind": kind, "date": dates[kind]} for kind in kinds
+              if _is_date_str(dates.get(kind)) and dates[kind] >= since]
+    events.sort(key=lambda e: (e["date"], e["kind"]))
+    return events
+
+
+def tool_get_updates_since(data: CatalogData, args: dict) -> dict:
+    tool = "get_updates_since"
+    _check_args(tool, args, {"date", "kinds", "limit", "offset"})
+    since = _require_date(tool, args, "date")
+
+    kinds_arg = args.get("kinds")
+    if kinds_arg is None:
+        kinds = list(DEFAULT_UPDATE_KINDS)
+    else:
+        if (not isinstance(kinds_arg, list) or not kinds_arg
+                or not all(isinstance(k, str) for k in kinds_arg)):
+            raise ToolError(
+                f"{tool}: 'kinds' must be a non-empty list of event kinds; "
+                f"known kinds: {', '.join(UPDATE_KINDS)}")
+        unknown = sorted(set(kinds_arg) - set(UPDATE_KINDS))
+        if unknown:
+            raise ToolError(
+                f"{tool}: unknown kind(s) {', '.join(unknown)}; "
+                f"known kinds: {', '.join(UPDATE_KINDS)}")
+        kinds = [k for k in UPDATE_KINDS if k in set(kinds_arg)]
+
+    limit = _opt_limit(tool, args, DEFAULT_UPDATES_LIMIT, MAX_UPDATES_LIMIT)
+    offset = args.get("offset", 0)
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ToolError(f"{tool}: 'offset' must be an integer >= 0, got {offset!r}")
+
+    data.ensure_loaded()
+    counts = Counter()
+    matches = []
+    for item in data.catalog_by_id.values():
+        events = _update_events(item, kinds, since)
+        if not events:
+            continue
+        counts.update(e["kind"] for e in events)
+        product = item.get("product")
+        cvss_scores = [c["score"] for c in item.get("cvss") or []
+                       if isinstance(c, dict)
+                       and isinstance(c.get("score"), (int, float))]
+        matches.append({
+            "id": item.get("id"),
+            "product": (product.get("en") if isinstance(product, dict)
+                        else product),
+            "score_max": max(cvss_scores) if cvss_scores else None,
+            "category": item.get("category"),
+            "kev": bool(item.get("kev")),
+            "in_the_wild": bool(item.get("in_the_wild")),
+            "malware": bool(item.get("malware")),
+            "code_available": bool(item.get("code_available")),
+            "repro": item.get("repro"),
+            "ecosystems": _ecosystems(item),
+            "collected": item.get("collected"),
+            "updated": item.get("updated"),
+            "timeline": item.get("timeline"),
+            "path": item.get("path"),
+            "events": events,
+            "_latest": events[-1]["date"],
+        })
+    # Newest event first; id ascending as a stable tiebreak so offset
+    # paging over one catalog snapshot is deterministic.
+    matches.sort(key=lambda r: str(r.get("id", "")))
+    matches.sort(key=lambda r: r["_latest"], reverse=True)
+    page = matches[offset:offset + limit]
+    for record in page:
+        del record["_latest"]
+    return {
+        "since": since,
+        "inclusive": True,
+        "kinds": kinds,
+        "total": len(matches),
+        "returned": len(page),
+        "offset": offset,
+        "limit": limit,
+        "counts_by_kind": {kind: counts.get(kind, 0) for kind in kinds},
+        "results": page,
+        "note": (
+            "Derived from catalog timeline/collected/updated date fields; "
+            "cofflab does not publish a delta feed yet, so removed entries "
+            "and field-level changes without a dated timeline event are "
+            "not detectable here. 'updated' events are excluded unless "
+            "requested via kinds, because catalog regeneration "
+            "bulk-touches that field. Dates are day-granular and the "
+            "boundary is inclusive, so re-syncing from the last sync date "
+            "re-returns that day; deduplicate by id."
+        ),
+        "_data": data.data_meta(),
+    }
+
+
 def tool_stats(data: CatalogData, args: dict) -> dict:
     _check_args("stats", args, set())
     data.ensure_loaded()
@@ -552,6 +793,11 @@ def tool_stats(data: CatalogData, args: dict) -> dict:
             Counter(str(i.get("repro")) for i in items).items())),
         "category_distribution": dict(sorted(
             Counter(str(i.get("category")) for i in items).items())),
+        # Entries per ecosystem, derived from PURL prefixes; an entry
+        # with PURLs in two ecosystems counts in both, entries without
+        # a PURL count in none.
+        "ecosystem_distribution": dict(sorted(Counter(
+            eco for i in items for eco in _ecosystems(i)).items())),
         "catalog_generated": (data.catalog or {}).get("generated"),
         "slim_generated": (data.slim or {}).get("generated"),
         "kev_catalog_version": (data.catalog or {}).get("kev_catalog_version"),
@@ -565,15 +811,21 @@ TOOLS = [
         "name": "search_entries",
         "description": (
             "Search the cofflab vulnerability catalog (slim index). All "
-            "filters are optional and combine with AND. Returns matching "
-            "slim records plus the total hit count. Read-only; never "
-            "returns PoC code."
+            "filters are optional and combine with AND, including fuzzy "
+            "product/package matching and ecosystem filtering derived "
+            "from PURL prefixes (each result carries its derived "
+            "ecosystems list). Returns matching slim records plus the "
+            "total hit count. Read-only; never returns PoC code."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string",
                           "description": "Case-insensitive substring matched against entry id and product name."},
+                "product": {"type": "string",
+                            "description": "Fuzzy product/package match: case-insensitive substring against the product name and PURL package names, with '-', '_', '.' and spaces treated as equivalent (e.g. 'widget_server' matches 'Widget Server')."},
+                "ecosystem": {"type": "string",
+                              "description": "Package ecosystem derived from PURL prefixes, e.g. pypi, npm, gem, cargo, golang. Accepts 'pkg:pypi' form and aliases python/go/ruby/rust/node. Unknown values error and list the ecosystems present."},
                 "category": {"type": "string",
                              "description": "Category filter, e.g. web, net, runtime, os, ai, db."},
                 "min_score": {"type": "number", "minimum": 0, "maximum": 10,
@@ -633,12 +885,46 @@ TOOLS = [
         },
     },
     {
+        "name": "get_updates_since",
+        "description": (
+            "Incremental sync: entries with a dated catalog event on or "
+            "after the given date (inclusive, day-granular), newest event "
+            "first, each with its events list and metadata only (no PoC "
+            "code). Event kinds: added (timeline.ingested/collected), "
+            "disclosed, kev_added, wild_first_reported, patch_available, "
+            "and updated (opt-in via kinds; excluded by default because "
+            "catalog regeneration bulk-touches the updated field). "
+            "Derived from catalog fields because cofflab publishes no "
+            "delta feed yet: removed entries and undated field changes "
+            "are not detectable. Page with limit/offset over total."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                         "description": "Start date YYYY-MM-DD, inclusive. Re-syncing from the last sync date re-returns that day; deduplicate by id."},
+                "kinds": {"type": "array",
+                          "items": {"type": "string",
+                                    "enum": list(UPDATE_KINDS)},
+                          "description": "Event kinds to include. Default: all except 'updated'."},
+                "limit": {"type": "integer", "minimum": 1,
+                          "maximum": MAX_UPDATES_LIMIT,
+                          "default": DEFAULT_UPDATES_LIMIT,
+                          "description": "Max records returned (total always reported)."},
+                "offset": {"type": "integer", "minimum": 0, "default": 0,
+                           "description": "Records to skip, for paging through total."},
+            },
+            "required": ["date"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "stats",
         "description": (
             "Catalog-wide statistics: total entries, KEV / in-the-wild / "
-            "malware / code-available counts, reproduction and category "
-            "distributions, catalog generation time, KEV catalog version, "
-            "and schema version."
+            "malware / code-available counts, reproduction, category and "
+            "ecosystem (PURL-derived) distributions, catalog generation "
+            "time, KEV catalog version, and schema version."
         ),
         "inputSchema": {"type": "object", "properties": {},
                         "additionalProperties": False},
@@ -649,6 +935,7 @@ TOOL_HANDLERS = {
     "search_entries": tool_search_entries,
     "get_entry": tool_get_entry,
     "get_mitigation": tool_get_mitigation,
+    "get_updates_since": tool_get_updates_since,
     "stats": tool_stats,
 }
 
